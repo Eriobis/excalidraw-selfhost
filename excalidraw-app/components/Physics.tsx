@@ -5,8 +5,13 @@
 //   scene, so collaborators see the same flag).
 // - A group (outermost group id) moves as one rigid body; a container's bound
 //   text moves with it; arrows bound to a moved shape are re-routed.
-// - Locked solid elements are static: they push but are never pushed (ground,
-//   walls).
+// - Anchored (`customData.anchored`) or locked solid elements are static: they
+//   push but are never pushed (ground, walls, ramps). Anchored ones stay
+//   editable: select, move, resize, delete them as usual.
+// - Gravity needs at least one static body. A body that falls more than
+//   LOST_MARGIN below the lowest static body is "lost": it is no longer
+//   simulated (nothing falls forever) until "Bring them back" drops it into
+//   view again.
 // - Elements the user is dragging / resizing / creating / editing are "held":
 //   they push with infinite mass and are never moved by the simulation.
 // - Gravity is local to this browser tab (not synced). Only one collaborator
@@ -87,6 +92,7 @@ const ITERATIONS = 6;
 const EPSILON = 0.02; // px; smaller net moves are not written
 const AIR_DAMPING = 0.995;
 const CONTACT_FRICTION = 0.8; // tangential velocity kept per frame in contact
+const LOST_MARGIN = 2000; // px below the lowest static body
 
 // ---------------------------------------------------------------------------
 // geometry
@@ -97,6 +103,9 @@ type Poly = Vec[];
 
 const isSolid = (el: ExcalidrawElement) =>
   (el.customData as { solid?: boolean } | undefined)?.solid === true;
+
+const isAnchored = (el: ExcalidrawElement) =>
+  (el.customData as { anchored?: boolean } | undefined)?.anchored === true;
 
 /** elements that can carry the solid flag */
 export const canBeSolid = (el: ExcalidrawElement) =>
@@ -398,13 +407,42 @@ const buildBodies = (
       members,
       polys,
       bounds,
-      static: list.some((el) => el.locked),
+      static: list.some((el) => el.locked || isAnchored(el)),
       held: members.some((el) => heldIds.has(el.id)),
       off: [0, 0],
       ref: [list[0].x, list[0].y],
     });
   }
   return bodies;
+};
+
+/**
+ * Splits bodies into simulated ones and lost ones (fell far below every
+ * static body). `hasGround` is false when there is no static body at all.
+ */
+const classify = (bodies: Body[]) => {
+  let groundY = -Infinity;
+  for (const b of bodies) {
+    if (b.static) {
+      groundY = Math.max(groundY, b.bounds[3]);
+    }
+  }
+  const hasGround = groundY > -Infinity;
+  const active: Body[] = [];
+  const lost: Body[] = [];
+  for (const b of bodies) {
+    if (
+      hasGround &&
+      !b.static &&
+      !b.held &&
+      b.bounds[1] > groundY + LOST_MARGIN
+    ) {
+      lost.push(b);
+    } else {
+      active.push(b);
+    }
+  }
+  return { active, lost, hasGround };
 };
 
 type Velocity = { vx: number; vy: number };
@@ -624,7 +662,12 @@ export const PhysicsController = () => {
         schedule();
         return;
       }
-      const bodies = buildBodies(api.getSceneElements(), appState, pointerDown);
+      const { active: bodies, lost, hasGround } = classify(
+        buildBodies(api.getSceneElements(), appState, pointerDown),
+      );
+      for (const b of lost) {
+        velocities.delete(b.key);
+      }
 
       // track the velocity of held bodies so a release throws them
       const held = new Map<string, Vec>();
@@ -646,7 +689,8 @@ export const PhysicsController = () => {
         velocities.clear();
       }
 
-      const moved = step(bodies, velocities, s.gravity);
+      // no ground at all: nothing to land on, so gravity pauses
+      const moved = step(bodies, velocities, s.gravity && hasGround);
       if (moved) {
         applying = true;
         try {
@@ -729,10 +773,10 @@ const selectedSolidable = (api: ExcalidrawImperativeAPI) => {
     .filter((el) => appState.selectedElementIds[el.id] && canBeSolid(el));
 };
 
-const setSolid = (
+const setFlags = (
   api: ExcalidrawImperativeAPI,
   targets: readonly ExcalidrawElement[],
-  solid: boolean,
+  flags: { solid?: boolean; anchored?: boolean },
 ) => {
   const ids = new Set(targets.map((t) => t.id));
   if (!ids.size) {
@@ -744,10 +788,12 @@ const setSolid = (
         return el;
       }
       const customData: Record<string, unknown> = { ...el.customData };
-      if (solid) {
-        customData.solid = true;
-      } else {
-        delete customData.solid;
+      for (const [key, on] of Object.entries(flags)) {
+        if (on) {
+          customData[key] = true;
+        } else if (on === false) {
+          delete customData[key];
+        }
       }
       return {
         ...el,
@@ -776,8 +822,7 @@ const addGround = (api: ExcalidrawImperativeAPI) => {
       backgroundColor: "#ced4da",
       strokeColor: "#868e96",
       fillStyle: "solid",
-      locked: true,
-      customData: { solid: true },
+      customData: { solid: true, anchored: true },
     },
   ]);
   api.updateScene({
@@ -786,14 +831,65 @@ const addGround = (api: ExcalidrawImperativeAPI) => {
   });
 };
 
+/**
+ * Drops lost bodies back just above a ground: the static body that overlaps
+ * the current view the most (else the one closest to its centre), side by
+ * side, centred on the visible part of that ground.
+ */
+const bringBack = (api: ExcalidrawImperativeAPI) => {
+  const bodies = buildBodies(api.getSceneElements(), api.getAppState(), false);
+  const { lost } = classify(bodies);
+  const grounds = bodies.filter((b) => b.static);
+  if (!lost.length || !grounds.length) {
+    return;
+  }
+  const { scrollX, scrollY, zoom, width, height } = api.getAppState();
+  const vx1 = -scrollX;
+  const vx2 = vx1 + width / zoom.value;
+  const vcx = (vx1 + vx2) / 2;
+  const vcy = -scrollY + height / zoom.value / 2;
+  const overlap = (g: Body) =>
+    Math.max(0, Math.min(g.bounds[2], vx2) - Math.max(g.bounds[0], vx1));
+  const dist = (g: Body) =>
+    Math.hypot(
+      (g.bounds[0] + g.bounds[2]) / 2 - vcx,
+      (g.bounds[1] + g.bounds[3]) / 2 - vcy,
+    );
+  const ground = grounds.reduce((best, g) =>
+    overlap(g) > overlap(best) ||
+    (overlap(g) === overlap(best) && dist(g) < dist(best))
+      ? g
+      : best,
+  );
+  const cx =
+    overlap(ground) > 0
+      ? (Math.max(ground.bounds[0], vx1) + Math.min(ground.bounds[2], vx2)) / 2
+      : (ground.bounds[0] + ground.bounds[2]) / 2;
+  const gap = 20;
+  const total =
+    lost.reduce((sum, b) => sum + (b.bounds[2] - b.bounds[0]), 0) +
+    gap * (lost.length - 1);
+  let x = cx - total / 2;
+  for (const b of lost) {
+    const h = b.bounds[3] - b.bounds[1];
+    // bottoms aligned 40 px above the ground
+    const y = ground.bounds[1] - 40 - h;
+    b.off = [x - b.bounds[0], y - b.bounds[1]];
+    x += b.bounds[2] - b.bounds[0] + gap;
+  }
+  applyOffsets(api, lost, CaptureUpdateAction.IMMEDIATELY);
+};
+
 export const PhysicsPanel = () => {
   const excalidrawAPI = useExcalidrawAPI();
   const [settings, setSettings] = useAtom(physicsSettingsAtom);
   const [stats, setStats] = useState({
     selected: 0,
     selectedSolid: 0,
+    selectedAnchored: 0,
     solid: 0,
     ground: 0,
+    lost: 0,
   });
 
   useEffect(() => {
@@ -807,25 +903,38 @@ export const PhysicsPanel = () => {
       let selectedSolid = 0;
       let solid = 0;
       let ground = 0;
+      let selectedAnchored = 0;
       for (const el of elements) {
         if (!canBeSolid(el)) {
           continue;
         }
         const s = isSolid(el);
+        const fixed = s && (el.locked || isAnchored(el));
         solid += s ? 1 : 0;
-        ground += s && el.locked ? 1 : 0;
+        ground += fixed ? 1 : 0;
         if (appState.selectedElementIds[el.id]) {
           selected++;
           selectedSolid += s ? 1 : 0;
+          selectedAnchored += fixed ? 1 : 0;
         }
       }
+      const lost = solid
+        ? classify(buildBodies(elements, appState, false)).lost.length
+        : 0;
+      const next = {
+        selected,
+        selectedSolid,
+        selectedAnchored,
+        solid,
+        ground,
+        lost,
+      };
       setStats((prev) =>
-        prev.selected === selected &&
-        prev.selectedSolid === selectedSolid &&
-        prev.solid === solid &&
-        prev.ground === ground
+        (Object.keys(next) as (keyof typeof next)[]).every(
+          (k) => prev[k] === next[k],
+        )
           ? prev
-          : { selected, selectedSolid, solid, ground },
+          : next,
       );
     };
     update();
@@ -844,6 +953,8 @@ export const PhysicsPanel = () => {
 
   const allSelectedSolid =
     stats.selected > 0 && stats.selectedSolid === stats.selected;
+  const allSelectedAnchored =
+    stats.selected > 0 && stats.selectedAnchored === stats.selected;
 
   return (
     <div className="physics-panel">
@@ -853,10 +964,12 @@ export const PhysicsPanel = () => {
         disabled={!stats.selected}
         onClick={() =>
           excalidrawAPI &&
-          setSolid(
+          setFlags(
             excalidrawAPI,
             selectedSolidable(excalidrawAPI),
-            !allSelectedSolid,
+            allSelectedSolid
+              ? { solid: false, anchored: false }
+              : { solid: true },
           )
         }
       >
@@ -869,6 +982,36 @@ export const PhysicsPanel = () => {
           : "Select elements to make them solid."}{" "}
         {stats.solid} solid in this board.
       </div>
+      <button
+        type="button"
+        className="physics-panel__secondary"
+        disabled={!stats.selected}
+        title="Anchored shapes are solid but never pushed or pulled by gravity. They stay editable."
+        onClick={() =>
+          excalidrawAPI &&
+          setFlags(
+            excalidrawAPI,
+            selectedSolidable(excalidrawAPI),
+            allSelectedAnchored
+              ? { anchored: false }
+              : { solid: true, anchored: true },
+          )
+        }
+      >
+        {allSelectedAnchored ? "Unanchor selection" : "Anchor selection"}
+      </button>
+      {stats.lost > 0 && (
+        <div className="physics-panel__lost">
+          {stats.lost} shape{stats.lost > 1 ? "s" : ""} fell below the ground.
+          <button
+            type="button"
+            className="physics-panel__secondary"
+            onClick={() => excalidrawAPI && bringBack(excalidrawAPI)}
+          >
+            Bring {stats.lost > 1 ? "them" : "it"} back
+          </button>
+        </div>
+      )}
 
       <label className="physics-panel__row">
         <input
@@ -902,6 +1045,12 @@ export const PhysicsPanel = () => {
         />
         Gravity
       </label>
+      {settings.gravity && stats.ground === 0 && (
+        <div className="physics-panel__hint">
+          No ground in this board: gravity is paused. Add ground or anchor a
+          shape.
+        </div>
+      )}
 
       <button
         type="button"
@@ -916,10 +1065,10 @@ export const PhysicsPanel = () => {
         disabled={!stats.solid}
         onClick={() =>
           excalidrawAPI &&
-          setSolid(
+          setFlags(
             excalidrawAPI,
             excalidrawAPI.getSceneElements().filter(isSolid),
-            false,
+            { solid: false, anchored: false },
           )
         }
       >
@@ -928,9 +1077,11 @@ export const PhysicsPanel = () => {
 
       <div className="physics-panel__hint">
         Solid shapes push each other out of the way while you drag them.
-        <b> Locked</b> solid shapes never move: use them as ground and walls.
-        Groups move as one piece. With gravity on, shapes fall and stack; drag
-        and release quickly to throw one.
+        <b> Anchored</b> (or locked) solid shapes never move by themselves: use
+        them as ground, walls and ramps. You can still select, move and resize
+        them. Groups move as one piece. With gravity on, shapes fall and stack;
+        drag and release quickly to throw one. Shapes that fall far below the
+        lowest ground stop and can be brought back.
         <br />
         <br />
         Gravity only runs in this browser: when collaborating, only one person

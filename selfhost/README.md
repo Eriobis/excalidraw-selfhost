@@ -23,10 +23,12 @@ live on the `selfhost` branch; `master` follows upstream.
     instead of overlapping them, in a chain; one undo reverts the drag and the
     pushes;
   - groups move as one body, labels and bound arrows follow;
-  - **locked** solids never move: use them as ground and walls;
+  - **anchored** solids never move by themselves but stay editable: use them
+    as ground, walls and ramps (locked solids behave the same);
   - **gravity**: solids fall and stack; drag and release fast to throw. It runs
     only in the tab that turned it on (not synced), so only one collaborator
-    should enable it.
+    should enable it. Gravity pauses when there is no ground; shapes that
+    fall 2000 px below the lowest ground stop and can be brought back.
   - Collision shapes are convex (box, diamond, ellipse, convex hull of
     lines/freehand). Bodies slide but don't rotate.
 - **Built with [bun](https://bun.sh)** (install + vite on the bun runtime):
