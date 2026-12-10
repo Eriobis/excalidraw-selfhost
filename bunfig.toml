@@ -1,0 +1,5 @@
+# Self-hosted build uses bun (see ../build/Dockerfile on the server).
+# Hoisted layout = same resolution as pnpm's; the isolated one hands vite the
+# old sass 1.51 from packages/excalidraw and the build fails.
+[install]
+linker = "hoisted"
