@@ -21,72 +21,56 @@ import type {
   DataURL,
 } from "@excalidraw/excalidraw/types";
 
-import { FILE_CACHE_MAX_AGE_SEC } from "../app_constants";
-
 import { getSyncableElements } from "./syncable";
 
 import type Portal from "../collab/Portal";
 import type { Socket } from "socket.io-client";
-import type { Bytes } from "firebase/firestore";
-import type { UploadMetadata } from "firebase/storage";
 import type { SyncableExcalidrawElement } from "./syncable";
 
 // private
 // -----------------------------------------------------------------------------
+// Self-hosted: the "firebase" API is kept for the callers, but everything is
+// stored on this origin under /storage/ (nginx WebDAV PUT/GET). All payloads
+// are encrypted client-side exactly as before.
 
-let FIREBASE_CONFIG: Record<string, any>;
-try {
-  FIREBASE_CONFIG = JSON.parse(import.meta.env.VITE_APP_FIREBASE_CONFIG);
-} catch (error: any) {
-  console.warn(
-    `Error JSON parsing firebase config. Supplied value: ${
-      import.meta.env.VITE_APP_FIREBASE_CONFIG
-    }`,
-  );
-  FIREBASE_CONFIG = {};
-}
+const STORAGE_PREFIX = "/storage";
 
-const lazy = <T>(load: () => Promise<T>) => {
-  let promise: Promise<T> | null = null;
-  return () =>
-    (promise ??= load().catch((error) => {
-      promise = null;
-      throw error;
-    }));
+const storageUrl = (path: string) =>
+  `${STORAGE_PREFIX}/${path.replace(/^\/+/, "")}`;
+
+const putBytes = async (path: string, data: Blob | Uint8Array | string) => {
+  const response = await fetch(storageUrl(path), {
+    method: "PUT",
+    body: data as BodyInit,
+  });
+  if (!response.ok) {
+    throw new Error(`storage PUT ${path} failed: ${response.status}`);
+  }
 };
 
-const _initializeFirebase = lazy(async () => {
-  const sdk = await import("./firebaseSDK");
-  return { sdk, app: sdk.initializeApp(FIREBASE_CONFIG) };
-});
+const toBase64 = (bytes: Uint8Array) => {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+};
 
-const _loadFirestore = lazy(async () => {
-  const { sdk, app } = await _initializeFirebase();
-  const { getFirestore, doc, getDoc, runTransaction, Bytes } = sdk;
-  return { firestore: getFirestore(app), doc, getDoc, runTransaction, Bytes };
-});
-
-const _loadStorage = lazy(async () => {
-  const { sdk, app } = await _initializeFirebase();
-  const { getStorage, ref, uploadBytes } = sdk;
-  return { storage: getStorage(app), ref, uploadBytes };
-});
+const fromBase64 = (b64: string) =>
+  Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 
 // -----------------------------------------------------------------------------
 
 export const uploadBytesToFirebase = async (
   path: string,
   data: Blob | Uint8Array,
-  metadata?: UploadMetadata,
-) => {
-  const { storage, ref, uploadBytes } = await _loadStorage();
-  return uploadBytes(ref(storage, path), data, metadata);
-};
+  _metadata?: unknown,
+) => putBytes(path, data);
 
 type FirebaseStoredScene = {
   sceneVersion: number;
-  iv: Bytes;
-  ciphertext: Bytes;
+  iv: string;
+  ciphertext: string;
 };
 
 const encryptElements = async (
@@ -104,8 +88,8 @@ const decryptElements = async (
   data: FirebaseStoredScene,
   roomKey: string,
 ): Promise<readonly ExcalidrawElement[]> => {
-  const ciphertext = data.ciphertext.toUint8Array() as Uint8Array<ArrayBuffer>;
-  const iv = data.iv.toUint8Array() as Uint8Array<ArrayBuffer>;
+  const ciphertext = fromBase64(data.ciphertext) as Uint8Array<ArrayBuffer>;
+  const iv = fromBase64(data.iv) as Uint8Array<ArrayBuffer>;
 
   const decrypted = await decryptData(iv, ciphertext, roomKey);
   const decodedData = new TextDecoder("utf-8").decode(
@@ -148,21 +132,13 @@ export const saveFilesToFirebase = async ({
   prefix: string;
   files: { id: FileId; buffer: Uint8Array }[];
 }) => {
-  // failing to load the SDK must fail the whole save rather than be reported
-  // per file as `erroredFiles` (which share links ignore, and collab never
-  // retries)
-  const { storage, ref, uploadBytes } = await _loadStorage();
-
   const erroredFiles: FileId[] = [];
   const savedFiles: FileId[] = [];
 
   await Promise.all(
     files.map(async ({ id, buffer }) => {
       try {
-        const storageRef = ref(storage, `${prefix}/${id}`);
-        await uploadBytes(storageRef, buffer, {
-          cacheControl: `public, max-age=${FILE_CACHE_MAX_AGE_SEC}`,
-        });
+        await putBytes(`${prefix}/${id}`, buffer);
         savedFiles.push(id);
       } catch (error: any) {
         erroredFiles.push(id);
@@ -179,12 +155,26 @@ const createFirebaseSceneDocument = async (
 ) => {
   const sceneVersion = getSceneVersion(elements);
   const { ciphertext, iv } = await encryptElements(roomKey, elements);
-  const { Bytes } = await _loadFirestore();
   return {
     sceneVersion,
-    ciphertext: Bytes.fromUint8Array(new Uint8Array(ciphertext)),
-    iv: Bytes.fromUint8Array(iv),
+    ciphertext: toBase64(new Uint8Array(ciphertext)),
+    iv: toBase64(iv),
   } as FirebaseStoredScene;
+};
+
+const fetchStoredScene = async (
+  roomId: string,
+): Promise<FirebaseStoredScene | null> => {
+  const response = await fetch(storageUrl(`scenes/${roomId}.json`), {
+    cache: "no-store",
+  });
+  if (response.status === 404) {
+    return null;
+  }
+  if (!response.ok) {
+    throw new Error(`storage GET scene failed: ${response.status}`);
+  }
+  return (await response.json()) as FirebaseStoredScene;
 };
 
 export const saveToFirebase = async (
@@ -203,21 +193,11 @@ export const saveToFirebase = async (
     return null;
   }
 
-  const { firestore, doc, runTransaction } = await _loadFirestore();
-  const docRef = doc(firestore, "scenes", roomId);
-
-  const storedScene = await runTransaction(firestore, async (transaction) => {
-    const snapshot = await transaction.get(docRef);
-
-    if (!snapshot.exists()) {
-      const storedScene = await createFirebaseSceneDocument(elements, roomKey);
-
-      transaction.set(docRef, storedScene);
-
-      return storedScene;
-    }
-
-    const prevStoredScene = snapshot.data() as FirebaseStoredScene;
+  const prevStoredScene = await fetchStoredScene(roomId);
+  let storedScene: FirebaseStoredScene;
+  if (!prevStoredScene) {
+    storedScene = await createFirebaseSceneDocument(elements, roomKey);
+  } else {
     const prevStoredElements = getSyncableElements(
       restoreElements(await decryptElements(prevStoredScene, roomKey), null),
     );
@@ -228,17 +208,12 @@ export const saveToFirebase = async (
         appState,
       ),
     );
-
-    const storedScene = await createFirebaseSceneDocument(
+    storedScene = await createFirebaseSceneDocument(
       reconciledElements,
       roomKey,
     );
-
-    transaction.update(docRef, storedScene);
-
-    // Return the stored elements as the in memory `reconciledElements` could have mutated in the meantime
-    return storedScene;
-  });
+  }
+  await putBytes(`scenes/${roomId}.json`, JSON.stringify(storedScene));
 
   const storedElements = getSyncableElements(
     restoreElements(await decryptElements(storedScene, roomKey), null),
@@ -254,13 +229,10 @@ export const loadFromFirebase = async (
   roomKey: string,
   socket: Socket | null,
 ): Promise<readonly SyncableExcalidrawElement[] | null> => {
-  const { firestore, doc, getDoc } = await _loadFirestore();
-  const docRef = doc(firestore, "scenes", roomId);
-  const docSnap = await getDoc(docRef);
-  if (!docSnap.exists()) {
+  const storedScene = await fetchStoredScene(roomId);
+  if (!storedScene) {
     return null;
   }
-  const storedScene = docSnap.data() as FirebaseStoredScene;
   const elements = getSyncableElements(
     restoreElements(await decryptElements(storedScene, roomKey), null, {
       deleteInvisibleElements: true,
@@ -285,10 +257,7 @@ export const loadFilesFromFirebase = async (
   await Promise.all(
     [...new Set(filesIds)].map(async (id) => {
       try {
-        const url = `https://firebasestorage.googleapis.com/v0/b/${
-          FIREBASE_CONFIG.storageBucket
-        }/o/${encodeURIComponent(prefix.replace(/^\//, ""))}%2F${id}`;
-        const response = await fetch(`${url}?alt=media`);
+        const response = await fetch(storageUrl(`${prefix}/${id}`));
         if (response.status < 400) {
           const arrayBuffer = await response.arrayBuffer();
 

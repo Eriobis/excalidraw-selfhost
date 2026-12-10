@@ -245,11 +245,20 @@ export const exportToBackend = async (
       maxBytes: FILE_UPLOAD_MAX_BYTES,
     });
 
-    const response = await fetch(BACKEND_V2_POST, {
-      method: "POST",
-      body: payload.buffer,
+    // self-hosted: PUT the encrypted blob under a random id on this origin
+    const id = Array.from(window.crypto.getRandomValues(new Uint8Array(10)))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    const response = await fetch(`${BACKEND_V2_POST}${id}`, {
+      method: "PUT",
+      body: payload.buffer as ArrayBuffer,
     });
-    const json = await response.json();
+    const json: { id?: string; error_class?: string } =
+      response.status === 413
+        ? { error_class: "RequestTooLargeError" }
+        : response.ok
+        ? { id }
+        : {};
     if (json.id) {
       const url = new URL(window.location.href);
       // We need to store the key (and less importantly the id) as hash instead

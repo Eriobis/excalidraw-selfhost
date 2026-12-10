@@ -1,0 +1,178 @@
+.excalidraw {
+  .presentation-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding: 0.75rem;
+    overflow-y: auto;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  .presentation-panel__play {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    height: 2.25rem;
+    border-radius: var(--border-radius-lg);
+    border: 1px solid var(--color-primary);
+    background: var(--color-primary);
+    color: var(--color-surface-lowest, #fff);
+    font-family: inherit;
+    font-size: 0.875rem;
+    cursor: pointer;
+    svg {
+      width: 1rem;
+      height: 1rem;
+    }
+    &:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+  }
+  .presentation-panel__hint {
+    font-size: 0.85rem;
+    line-height: 1.45;
+    color: var(--color-gray-50, #999);
+    kbd {
+      font-family: inherit;
+      border: 1px solid var(--default-border-color);
+      border-radius: 4px;
+      padding: 0 0.3rem;
+    }
+  }
+  .presentation-panel__list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    li {
+      display: flex;
+      align-items: center;
+      border-radius: var(--border-radius-md);
+      &:hover {
+        background: var(--button-hover-bg);
+      }
+    }
+    button {
+      border: 0;
+      background: none;
+      color: inherit;
+      font-family: inherit;
+      cursor: pointer;
+    }
+  }
+  .presentation-panel__list li > button:first-child {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.45rem 0.4rem;
+    text-align: left;
+    min-width: 0;
+  }
+  .presentation-panel__num {
+    min-width: 1.5rem;
+    height: 1.5rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: var(--color-surface-high, #eee);
+    font-size: 0.75rem;
+  }
+  .presentation-panel__name {
+    font-size: 0.9rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .presentation-panel__from {
+    width: 2rem;
+    height: 2rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--color-primary) !important;
+    svg {
+      width: 1rem;
+      height: 1rem;
+    }
+  }
+}
+
+.presentation-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+}
+.presentation-overlay__half {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 50%;
+  border: 0;
+  background: transparent;
+  pointer-events: auto;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.presentation-overlay__half--prev {
+  left: 0;
+  cursor: w-resize;
+}
+.presentation-overlay__half--next {
+  right: 0;
+  cursor: e-resize;
+}
+.presentation-overlay__bar {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.25rem 0.5rem;
+  border-radius: 999px;
+  background: rgba(30, 30, 30, 0.75);
+  color: #fff;
+  font: 600 0.85rem/1 system-ui, sans-serif;
+  pointer-events: auto;
+  opacity: 0.35;
+  transition: opacity 0.2s;
+  &:hover {
+    opacity: 1;
+  }
+  span {
+    padding: 0 0.4rem;
+    font-variant-numeric: tabular-nums;
+  }
+  button {
+    width: 2rem;
+    height: 2rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    svg {
+      width: 1.1rem;
+      height: 1.1rem;
+    }
+    &:hover {
+      background: rgba(255, 255, 255, 0.15);
+    }
+  }
+}
+
+// hide the editor chrome (menu, zoom, "exit zen mode") while presenting
+.excalidraw-presenting .excalidraw .layer-ui__wrapper {
+  display: none !important;
+}
