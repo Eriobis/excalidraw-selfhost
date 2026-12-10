@@ -1,3 +1,6 @@
+> **This fork is a self-hosted build** (own storage and collaboration, Boards, Present, Physics, bun build).
+> See [selfhost/README.md](selfhost/README.md). The rest of this README is upstream's.
+
 <p align="center">
   <a href="https://excalidraw.com" target="_blank" rel="noopener">
     <picture>

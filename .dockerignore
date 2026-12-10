@@ -18,3 +18,8 @@
 **/build
 **/dist
 **/node_modules
+
+# self-hosted build (bun)
+!bun.lock
+!bunfig.toml
+!selfhost/env.production.local
