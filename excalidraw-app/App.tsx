@@ -150,6 +150,7 @@ import "./index.scss";
 import { ExcalidrawPlusPromoBanner } from "./components/ExcalidrawPlusPromoBanner";
 import { AppSidebar } from "./components/AppSidebar";
 import { BoardThumbnailSync } from "./components/Boards";
+import { PhysicsController } from "./components/Physics";
 import { PresentationController } from "./components/Presentation";
 
 import type { CollabAPI } from "./collab/Collab";
@@ -1081,6 +1082,7 @@ const ExcalidrawWrapper = () => {
         <AppSidebar />
         <BoardThumbnailSync />
         <PresentationController />
+        <PhysicsController />
 
         {errorMessage && (
           <ErrorDialog onClose={() => setErrorMessage("")}>

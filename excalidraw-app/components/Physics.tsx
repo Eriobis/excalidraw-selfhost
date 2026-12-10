@@ -1,0 +1,941 @@
+// Self-hosted physics: "solid" elements push each other instead of
+// overlapping, and optional gravity makes them fall and stack.
+//
+// - An element is solid when `customData.solid === true` (synced with the
+//   scene, so collaborators see the same flag).
+// - A group (outermost group id) moves as one rigid body; a container's bound
+//   text moves with it; arrows bound to a moved shape are re-routed.
+// - Locked solid elements are static: they push but are never pushed (ground,
+//   walls).
+// - Elements the user is dragging / resizing / creating / editing are "held":
+//   they push with infinite mass and are never moved by the simulation.
+// - Gravity is local to this browser tab (not synced). Only one collaborator
+//   should have it on, otherwise two simulations fight over the same scene.
+//
+// Collision shapes are convex: rectangles/text/images = rotated box, diamond =
+// rhombus, ellipse = 20-gon, lines/freedraw = convex hull of their points.
+// Bodies translate only (no rotation). Separation is SAT + position-based
+// dynamics (velocity = displacement / dt), which is stable for stacks.
+
+import {
+  CaptureUpdateAction,
+  convertToExcalidrawElements,
+  useExcalidrawAPI,
+} from "@excalidraw/excalidraw";
+import { boltIcon } from "@excalidraw/excalidraw/components/icons";
+import {
+  getElementAbsoluteCoords,
+  isArrowElement,
+  isBindableElement,
+  isFrameLikeElement,
+  isFreeDrawElement,
+  isLinearElement,
+  Scene,
+  updateBoundElements,
+} from "@excalidraw/element";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { atom, useAtom } from "../app-jotai";
+
+import type {
+  ExcalidrawElement,
+  NonDeletedExcalidrawElement,
+} from "@excalidraw/element/types";
+import type {
+  AppState,
+  ExcalidrawImperativeAPI,
+} from "@excalidraw/excalidraw/types";
+
+import "./Physics.scss";
+
+// ---------------------------------------------------------------------------
+// settings
+// ---------------------------------------------------------------------------
+
+type PhysicsSettings = {
+  /** solids push each other (master switch) */
+  enabled: boolean;
+  gravity: boolean;
+  /** newly drawn shapes get the solid flag */
+  newShapesSolid: boolean;
+};
+
+const SETTINGS_KEY = "excalidraw-physics";
+
+const loadSettings = (): PhysicsSettings => {
+  const defaults: PhysicsSettings = {
+    enabled: true,
+    gravity: false,
+    newShapesSolid: false,
+  };
+  try {
+    const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+    // gravity is never restored on load: a falling scene on page open would
+    // surprise collaborators
+    return { ...defaults, ...saved, gravity: false };
+  } catch {
+    return defaults;
+  }
+};
+
+const physicsSettingsAtom = atom<PhysicsSettings>(loadSettings());
+
+const GRAVITY = 2400; // scene px / s²
+const MAX_SPEED = 4000; // scene px / s
+const DT = 1 / 60;
+const ITERATIONS = 6;
+const EPSILON = 0.02; // px; smaller net moves are not written
+const AIR_DAMPING = 0.995;
+const CONTACT_FRICTION = 0.8; // tangential velocity kept per frame in contact
+
+// ---------------------------------------------------------------------------
+// geometry
+// ---------------------------------------------------------------------------
+
+type Vec = [number, number];
+type Poly = Vec[];
+
+const isSolid = (el: ExcalidrawElement) =>
+  (el.customData as { solid?: boolean } | undefined)?.solid === true;
+
+/** elements that can carry the solid flag */
+export const canBeSolid = (el: ExcalidrawElement) =>
+  !el.isDeleted &&
+  !isFrameLikeElement(el) &&
+  !isArrowElement(el) &&
+  !(el.type === "text" && el.containerId);
+
+const convexHull = (pts: Vec[]): Vec[] => {
+  if (pts.length < 3) {
+    return pts;
+  }
+  const p = [...pts].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o: Vec, a: Vec, b: Vec) =>
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower: Vec[] = [];
+  for (const q of p) {
+    while (
+      lower.length >= 2 &&
+      cross(lower[lower.length - 2], lower[lower.length - 1], q) <= 0
+    ) {
+      lower.pop();
+    }
+    lower.push(q);
+  }
+  const upper: Vec[] = [];
+  for (let i = p.length - 1; i >= 0; i--) {
+    const q = p[i];
+    while (
+      upper.length >= 2 &&
+      cross(upper[upper.length - 2], upper[upper.length - 1], q) <= 0
+    ) {
+      upper.pop();
+    }
+    upper.push(q);
+  }
+  upper.pop();
+  lower.pop();
+  return lower.concat(upper);
+};
+
+const elementPolygon = (
+  el: ExcalidrawElement,
+  elementsMap: Map<string, ExcalidrawElement>,
+): Poly | null => {
+  const [, , , , cx, cy] = getElementAbsoluteCoords(el, elementsMap as any);
+  let local: Vec[];
+  const { x, y, width: w, height: h } = el;
+  if (isLinearElement(el) || isFreeDrawElement(el)) {
+    local = convexHull(
+      (el.points as readonly (readonly [number, number])[]).map(
+        ([px, py]) => [x + px, y + py] as Vec,
+      ),
+    );
+    if (local.length < 2) {
+      return null;
+    }
+  } else if (el.type === "diamond") {
+    local = [
+      [x + w / 2, y],
+      [x + w, y + h / 2],
+      [x + w / 2, y + h],
+      [x, y + h / 2],
+    ];
+  } else if (el.type === "ellipse") {
+    const N = 20;
+    local = [];
+    for (let i = 0; i < N; i++) {
+      const a = (i / N) * Math.PI * 2;
+      local.push([
+        x + w / 2 + (Math.cos(a) * w) / 2,
+        y + h / 2 + (Math.sin(a) * h) / 2,
+      ]);
+    }
+  } else {
+    local = [
+      [x, y],
+      [x + w, y],
+      [x + w, y + h],
+      [x, y + h],
+    ];
+  }
+  if (!el.angle) {
+    return local;
+  }
+  const cos = Math.cos(el.angle);
+  const sin = Math.sin(el.angle);
+  return local.map(([px, py]) => {
+    const dx = px - cx;
+    const dy = py - cy;
+    return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos] as Vec;
+  });
+};
+
+type AABB = [number, number, number, number];
+
+const polyBounds = (p: Poly): AABB => {
+  let x1 = Infinity;
+  let y1 = Infinity;
+  let x2 = -Infinity;
+  let y2 = -Infinity;
+  for (const [x, y] of p) {
+    x1 = Math.min(x1, x);
+    y1 = Math.min(y1, y);
+    x2 = Math.max(x2, x);
+    y2 = Math.max(y2, y);
+  }
+  return [x1, y1, x2, y2];
+};
+
+const project = (p: Poly, ax: number, ay: number, ox: number, oy: number) => {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const [x, y] of p) {
+    const d = (x + ox) * ax + (y + oy) * ay;
+    min = Math.min(min, d);
+    max = Math.max(max, d);
+  }
+  return [min, max];
+};
+
+const axesOf = (p: Poly, out: Vec[]) => {
+  for (let i = 0; i < p.length; i++) {
+    const [x1, y1] = p[i];
+    const [x2, y2] = p[(i + 1) % p.length];
+    const ex = x2 - x1;
+    const ey = y2 - y1;
+    const len = Math.hypot(ex, ey);
+    if (len > 1e-9) {
+      out.push([-ey / len, ex / len]);
+    }
+    if (p.length === 2) {
+      break;
+    }
+  }
+};
+
+/**
+ * Separating axis test between convex polygons A (offset oa) and B (offset
+ * ob). Returns the minimum translation (normal pointing from A to B, depth)
+ * or null when they don't overlap.
+ */
+const sat = (
+  a: Poly,
+  oa: Vec,
+  b: Poly,
+  ob: Vec,
+): { nx: number; ny: number; depth: number } | null => {
+  const axes: Vec[] = [];
+  axesOf(a, axes);
+  axesOf(b, axes);
+  let best = Infinity;
+  let bx = 0;
+  let by = 0;
+  for (const [ax, ay] of axes) {
+    const [amin, amax] = project(a, ax, ay, oa[0], oa[1]);
+    const [bmin, bmax] = project(b, ax, ay, ob[0], ob[1]);
+    const overlap = Math.min(amax, bmax) - Math.max(amin, bmin);
+    if (overlap <= 0) {
+      return null;
+    }
+    if (overlap < best) {
+      best = overlap;
+      bx = ax;
+      by = ay;
+    }
+  }
+  if (!isFinite(best)) {
+    return null;
+  }
+  // orient A → B using centroids
+  const centroid = (p: Poly, o: Vec) => {
+    let sx = 0;
+    let sy = 0;
+    for (const [x, y] of p) {
+      sx += x;
+      sy += y;
+    }
+    return [sx / p.length + o[0], sy / p.length + o[1]];
+  };
+  const [cax, cay] = centroid(a, oa);
+  const [cbx, cby] = centroid(b, ob);
+  if ((cbx - cax) * bx + (cby - cay) * by < 0) {
+    bx = -bx;
+    by = -by;
+  }
+  return { nx: bx, ny: by, depth: best };
+};
+
+// ---------------------------------------------------------------------------
+// bodies
+// ---------------------------------------------------------------------------
+
+type Body = {
+  key: string;
+  /** every element that moves with the body (incl. bound text) */
+  members: NonDeletedExcalidrawElement[];
+  polys: Poly[];
+  bounds: AABB; // at offset 0
+  static: boolean;
+  held: boolean;
+  /** accumulated displacement this step */
+  off: Vec;
+  /** reference position, for measuring the held body's velocity */
+  ref: Vec;
+};
+
+const bodyKey = (el: ExcalidrawElement) =>
+  el.groupIds.length ? `g:${el.groupIds[el.groupIds.length - 1]}` : el.id;
+
+const buildBodies = (
+  elements: readonly NonDeletedExcalidrawElement[],
+  appState: AppState,
+  pointerDown: boolean,
+): Body[] => {
+  const elementsMap = new Map<string, ExcalidrawElement>();
+  for (const el of elements) {
+    elementsMap.set(el.id, el);
+  }
+  const groups = new Map<string, NonDeletedExcalidrawElement[]>();
+  const boundTexts = new Map<string, NonDeletedExcalidrawElement[]>();
+  for (const el of elements) {
+    if (el.type === "text" && el.containerId) {
+      const list = boundTexts.get(el.containerId) ?? [];
+      list.push(el);
+      boundTexts.set(el.containerId, list);
+      continue;
+    }
+    if (isFrameLikeElement(el)) {
+      continue;
+    }
+    const key = bodyKey(el);
+    const list = groups.get(key) ?? [];
+    list.push(el);
+    groups.set(key, list);
+  }
+
+  const busy =
+    pointerDown ||
+    appState.selectedElementsAreBeingDragged ||
+    appState.isResizing ||
+    appState.isRotating;
+  const heldIds = new Set<string>();
+  if (busy) {
+    for (const id of Object.keys(appState.selectedElementIds)) {
+      if (appState.selectedElementIds[id]) {
+        heldIds.add(id);
+      }
+    }
+  }
+  if (appState.newElement) {
+    heldIds.add(appState.newElement.id);
+  }
+  if (appState.editingTextElement) {
+    heldIds.add(appState.editingTextElement.id);
+    if (appState.editingTextElement.containerId) {
+      heldIds.add(appState.editingTextElement.containerId);
+    }
+  }
+  if (appState.selectedLinearElement?.isEditing) {
+    heldIds.add(appState.selectedLinearElement.elementId);
+  }
+
+  const bodies: Body[] = [];
+  for (const [key, list] of groups) {
+    const solids = list.filter((el) => isSolid(el) && canBeSolid(el));
+    if (!solids.length) {
+      continue;
+    }
+    const polys: Poly[] = [];
+    for (const el of solids) {
+      const p = elementPolygon(el, elementsMap);
+      if (p) {
+        polys.push(p);
+      }
+    }
+    if (!polys.length) {
+      continue;
+    }
+    const members = [...list];
+    for (const el of list) {
+      const texts = boundTexts.get(el.id);
+      if (texts) {
+        members.push(...texts);
+      }
+    }
+    let bounds: AABB = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const p of polys) {
+      const b = polyBounds(p);
+      bounds = [
+        Math.min(bounds[0], b[0]),
+        Math.min(bounds[1], b[1]),
+        Math.max(bounds[2], b[2]),
+        Math.max(bounds[3], b[3]),
+      ];
+    }
+    bodies.push({
+      key,
+      members,
+      polys,
+      bounds,
+      static: list.some((el) => el.locked),
+      held: members.some((el) => heldIds.has(el.id)),
+      off: [0, 0],
+      ref: [list[0].x, list[0].y],
+    });
+  }
+  return bodies;
+};
+
+type Velocity = { vx: number; vy: number };
+
+/**
+ * One simulation step. Mutates `body.off` and `velocities`. Returns true if
+ * any body moved by more than EPSILON.
+ */
+const step = (
+  bodies: Body[],
+  velocities: Map<string, Velocity>,
+  gravity: boolean,
+): boolean => {
+  const dynamic = (b: Body) => !b.static && !b.held;
+
+  // integrate
+  if (gravity) {
+    for (const b of bodies) {
+      if (!dynamic(b)) {
+        continue;
+      }
+      const v = velocities.get(b.key) ?? { vx: 0, vy: 0 };
+      v.vy += GRAVITY * DT;
+      v.vx *= AIR_DAMPING;
+      v.vy *= AIR_DAMPING;
+      const s = Math.hypot(v.vx, v.vy);
+      if (s > MAX_SPEED) {
+        v.vx = (v.vx / s) * MAX_SPEED;
+        v.vy = (v.vy / s) * MAX_SPEED;
+      }
+      velocities.set(b.key, v);
+      b.off = [v.vx * DT, v.vy * DT];
+    }
+  }
+
+  // resolve overlaps
+  const contactNormal = new Map<string, Vec>();
+  for (let iter = 0; iter < ITERATIONS; iter++) {
+    let any = false;
+    for (let i = 0; i < bodies.length; i++) {
+      const A = bodies[i];
+      for (let j = i + 1; j < bodies.length; j++) {
+        const B = bodies[j];
+        const invA = dynamic(A) ? 1 : 0;
+        const invB = dynamic(B) ? 1 : 0;
+        if (invA + invB === 0) {
+          continue;
+        }
+        // broad phase
+        if (
+          A.bounds[0] + A.off[0] >= B.bounds[2] + B.off[0] ||
+          B.bounds[0] + B.off[0] >= A.bounds[2] + A.off[0] ||
+          A.bounds[1] + A.off[1] >= B.bounds[3] + B.off[1] ||
+          B.bounds[1] + B.off[1] >= A.bounds[3] + A.off[1]
+        ) {
+          continue;
+        }
+        for (const pa of A.polys) {
+          for (const pb of B.polys) {
+            const hit = sat(pa, A.off, pb, B.off);
+            if (!hit || hit.depth < 1e-3) {
+              continue;
+            }
+            any = true;
+            const total = invA + invB;
+            const ka = (hit.depth * invA) / total;
+            const kb = (hit.depth * invB) / total;
+            A.off = [A.off[0] - hit.nx * ka, A.off[1] - hit.ny * ka];
+            B.off = [B.off[0] + hit.nx * kb, B.off[1] + hit.ny * kb];
+            // normal pointing away from the other body
+            if (invA) {
+              contactNormal.set(A.key, [-hit.nx, -hit.ny]);
+            }
+            if (invB) {
+              contactNormal.set(B.key, [hit.nx, hit.ny]);
+            }
+          }
+        }
+      }
+    }
+    if (!any) {
+      break;
+    }
+  }
+
+  // velocities from displacement (position-based dynamics)
+  let moved = false;
+  for (const b of bodies) {
+    if (!dynamic(b)) {
+      continue;
+    }
+    const len = Math.hypot(b.off[0], b.off[1]);
+    if (len < EPSILON) {
+      b.off = [0, 0];
+      if (gravity) {
+        velocities.set(b.key, { vx: 0, vy: 0 });
+      }
+      continue;
+    }
+    moved = true;
+    if (gravity) {
+      let vx = b.off[0] / DT;
+      let vy = b.off[1] / DT;
+      const n = contactNormal.get(b.key);
+      if (n) {
+        // friction along the contact surface
+        const vn = vx * n[0] + vy * n[1];
+        const tx = vx - vn * n[0];
+        const ty = vy - vn * n[1];
+        vx = vn * n[0] + tx * CONTACT_FRICTION;
+        vy = vn * n[1] + ty * CONTACT_FRICTION;
+      }
+      velocities.set(b.key, { vx, vy });
+    }
+  }
+  return moved;
+};
+
+/** Writes the bodies' displacements into the scene, re-routing bound arrows. */
+const applyOffsets = (
+  api: ExcalidrawImperativeAPI,
+  bodies: Body[],
+  captureUpdate: (typeof CaptureUpdateAction)[keyof typeof CaptureUpdateAction],
+) => {
+  const moves = new Map<string, Vec>();
+  for (const b of bodies) {
+    if (b.static || b.held || (b.off[0] === 0 && b.off[1] === 0)) {
+      continue;
+    }
+    for (const m of b.members) {
+      moves.set(m.id, b.off);
+    }
+  }
+  if (!moves.size) {
+    return;
+  }
+  const all = api.getSceneElementsIncludingDeleted();
+  const byId = new Map(all.map((e) => [e.id, e]));
+  // clone the moved elements, the arrows bound to them and those arrows'
+  // labels: Scene mutates in place and the live elements must stay untouched
+  const cloneIds = new Set(moves.keys());
+  for (const id of moves.keys()) {
+    for (const be of byId.get(id)?.boundElements ?? []) {
+      if (be.type === "arrow") {
+        cloneIds.add(be.id);
+        for (const lbl of byId.get(be.id)?.boundElements ?? []) {
+          cloneIds.add(lbl.id);
+        }
+      }
+    }
+  }
+  const next = all.map((e) => (cloneIds.has(e.id) ? { ...e } : e));
+  const scene = new Scene(next);
+  const movedClones: NonDeletedExcalidrawElement[] = [];
+  for (const el of next) {
+    const off = moves.get(el.id);
+    if (off && !el.isDeleted) {
+      scene.mutateElement(
+        el as any,
+        { x: el.x + off[0], y: el.y + off[1] },
+        { informMutation: false, isDragging: false },
+      );
+      movedClones.push(el as NonDeletedExcalidrawElement);
+    }
+  }
+  for (const el of movedClones) {
+    if (isBindableElement(el)) {
+      updateBoundElements(el, scene, { simultaneouslyUpdated: movedClones });
+    }
+  }
+  api.updateScene({
+    elements: scene.getElementsIncludingDeleted(),
+    captureUpdate,
+  });
+};
+
+// ---------------------------------------------------------------------------
+// controller
+// ---------------------------------------------------------------------------
+
+/** Runs the simulation. Mount once, always. */
+export const PhysicsController = () => {
+  const excalidrawAPI = useExcalidrawAPI();
+  const [settings] = useAtom(physicsSettingsAtom);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const kickRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    } catch {
+      // ignore
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    if (!excalidrawAPI) {
+      return;
+    }
+    const api = excalidrawAPI;
+    let pointerDown = false;
+    let raf = 0;
+    let applying = false;
+    let lastHeld = new Map<string, Vec>();
+    const velocities = new Map<string, Velocity>();
+
+    const tick = () => {
+      raf = 0;
+      const s = settingsRef.current;
+      if (!s.enabled || api.isDestroyed) {
+        velocities.clear();
+        return;
+      }
+      const appState = api.getAppState();
+      if (appState.viewModeEnabled) {
+        schedule();
+        return;
+      }
+      const bodies = buildBodies(api.getSceneElements(), appState, pointerDown);
+
+      // track the velocity of held bodies so a release throws them
+      const held = new Map<string, Vec>();
+      for (const b of bodies) {
+        if (b.held) {
+          held.set(b.key, b.ref);
+          const prev = lastHeld.get(b.key);
+          if (prev) {
+            const v = velocities.get(b.key) ?? { vx: 0, vy: 0 };
+            // smooth over a few frames
+            v.vx = v.vx * 0.5 + ((b.ref[0] - prev[0]) / DT) * 0.5;
+            v.vy = v.vy * 0.5 + ((b.ref[1] - prev[1]) / DT) * 0.5;
+            velocities.set(b.key, v);
+          }
+        }
+      }
+      lastHeld = held;
+      if (!s.gravity) {
+        velocities.clear();
+      }
+
+      const moved = step(bodies, velocities, s.gravity);
+      if (moved) {
+        applying = true;
+        try {
+          // pushes during a user gesture are undone together with it;
+          // gravity motion is not recorded in history
+          applyOffsets(
+            api,
+            bodies,
+            s.gravity
+              ? CaptureUpdateAction.NEVER
+              : CaptureUpdateAction.EVENTUALLY,
+          );
+        } finally {
+          applying = false;
+        }
+      }
+      if (s.gravity || moved || pointerDown) {
+        schedule();
+      }
+    };
+
+    const schedule = () => {
+      if (!raf) {
+        raf = requestAnimationFrame(tick);
+      }
+    };
+
+    kickRef.current = schedule;
+    const unsubChange = api.onChange(() => {
+      if (!applying) {
+        schedule();
+      }
+    });
+    const unsubDown = api.onPointerDown(() => {
+      pointerDown = true;
+      schedule();
+    });
+    const unsubUp = api.onPointerUp(() => {
+      pointerDown = false;
+      // mark a shape being created as solid before the editor finalizes it,
+      // so it lands in the same undo step as its creation
+      const s = settingsRef.current;
+      const el = api.getAppState().newElement;
+      if (s.enabled && s.newShapesSolid && el && canBeSolid(el)) {
+        api.mutateElement(el as any, {
+          customData: { ...el.customData, solid: true },
+        });
+      }
+      schedule();
+    });
+    schedule();
+
+    return () => {
+      unsubChange();
+      unsubDown();
+      unsubUp();
+      kickRef.current = () => {};
+      if (raf) {
+        cancelAnimationFrame(raf);
+      }
+    };
+  }, [excalidrawAPI]);
+
+  // restart the loop when a setting changes
+  useEffect(() => {
+    kickRef.current();
+  }, [settings]);
+
+  return null;
+};
+
+// ---------------------------------------------------------------------------
+// sidebar panel
+// ---------------------------------------------------------------------------
+
+const selectedSolidable = (api: ExcalidrawImperativeAPI) => {
+  const appState = api.getAppState();
+  return api
+    .getSceneElements()
+    .filter((el) => appState.selectedElementIds[el.id] && canBeSolid(el));
+};
+
+const setSolid = (
+  api: ExcalidrawImperativeAPI,
+  targets: readonly ExcalidrawElement[],
+  solid: boolean,
+) => {
+  const ids = new Set(targets.map((t) => t.id));
+  if (!ids.size) {
+    return;
+  }
+  api.updateScene({
+    elements: api.getSceneElementsIncludingDeleted().map((el) => {
+      if (!ids.has(el.id)) {
+        return el;
+      }
+      const customData: Record<string, unknown> = { ...el.customData };
+      if (solid) {
+        customData.solid = true;
+      } else {
+        delete customData.solid;
+      }
+      return {
+        ...el,
+        customData,
+        version: el.version + 1,
+        versionNonce: Math.floor(Math.random() * 2 ** 31),
+        updated: Date.now(),
+      };
+    }),
+    captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+  });
+};
+
+const addGround = (api: ExcalidrawImperativeAPI) => {
+  const { scrollX, scrollY, zoom, width, height } = api.getAppState();
+  const viewW = width / zoom.value;
+  const viewH = height / zoom.value;
+  const groundH = 24;
+  const [ground] = convertToExcalidrawElements([
+    {
+      type: "rectangle",
+      x: -scrollX - viewW * 0.25,
+      y: -scrollY + viewH - groundH - 80 / zoom.value,
+      width: viewW * 1.5,
+      height: groundH,
+      backgroundColor: "#ced4da",
+      strokeColor: "#868e96",
+      fillStyle: "solid",
+      locked: true,
+      customData: { solid: true },
+    },
+  ]);
+  api.updateScene({
+    elements: [...api.getSceneElementsIncludingDeleted(), ground],
+    captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+  });
+};
+
+export const PhysicsPanel = () => {
+  const excalidrawAPI = useExcalidrawAPI();
+  const [settings, setSettings] = useAtom(physicsSettingsAtom);
+  const [stats, setStats] = useState({
+    selected: 0,
+    selectedSolid: 0,
+    solid: 0,
+    ground: 0,
+  });
+
+  useEffect(() => {
+    if (!excalidrawAPI) {
+      return;
+    }
+    const update = () => {
+      const elements = excalidrawAPI.getSceneElements();
+      const appState = excalidrawAPI.getAppState();
+      let selected = 0;
+      let selectedSolid = 0;
+      let solid = 0;
+      let ground = 0;
+      for (const el of elements) {
+        if (!canBeSolid(el)) {
+          continue;
+        }
+        const s = isSolid(el);
+        solid += s ? 1 : 0;
+        ground += s && el.locked ? 1 : 0;
+        if (appState.selectedElementIds[el.id]) {
+          selected++;
+          selectedSolid += s ? 1 : 0;
+        }
+      }
+      setStats((prev) =>
+        prev.selected === selected &&
+        prev.selectedSolid === selectedSolid &&
+        prev.solid === solid &&
+        prev.ground === ground
+          ? prev
+          : { selected, selectedSolid, solid, ground },
+      );
+    };
+    update();
+    return excalidrawAPI.onChange(update);
+  }, [excalidrawAPI]);
+
+  const toggleGravity = useCallback(() => {
+    if (!excalidrawAPI) {
+      return;
+    }
+    if (!settings.gravity && stats.ground === 0) {
+      addGround(excalidrawAPI);
+    }
+    setSettings((s) => ({ ...s, gravity: !s.gravity, enabled: true }));
+  }, [excalidrawAPI, settings.gravity, stats.ground, setSettings]);
+
+  const allSelectedSolid =
+    stats.selected > 0 && stats.selectedSolid === stats.selected;
+
+  return (
+    <div className="physics-panel">
+      <button
+        type="button"
+        className="physics-panel__primary"
+        disabled={!stats.selected}
+        onClick={() =>
+          excalidrawAPI &&
+          setSolid(
+            excalidrawAPI,
+            selectedSolidable(excalidrawAPI),
+            !allSelectedSolid,
+          )
+        }
+      >
+        {boltIcon}{" "}
+        {allSelectedSolid ? "Make selection not solid" : "Make selection solid"}
+      </button>
+      <div className="physics-panel__hint">
+        {stats.selected
+          ? `${stats.selectedSolid} of ${stats.selected} selected element(s) solid.`
+          : "Select elements to make them solid."}{" "}
+        {stats.solid} solid in this board.
+      </div>
+
+      <label className="physics-panel__row">
+        <input
+          type="checkbox"
+          checked={settings.enabled}
+          onChange={(e) =>
+            setSettings((s) => ({
+              ...s,
+              enabled: e.target.checked,
+              gravity: e.target.checked ? s.gravity : false,
+            }))
+          }
+        />
+        Solids push each other
+      </label>
+      <label className="physics-panel__row">
+        <input
+          type="checkbox"
+          checked={settings.newShapesSolid}
+          onChange={(e) =>
+            setSettings((s) => ({ ...s, newShapesSolid: e.target.checked }))
+          }
+        />
+        New shapes are solid
+      </label>
+      <label className="physics-panel__row">
+        <input
+          type="checkbox"
+          checked={settings.gravity}
+          onChange={toggleGravity}
+        />
+        Gravity
+      </label>
+
+      <button
+        type="button"
+        className="physics-panel__secondary"
+        onClick={() => excalidrawAPI && addGround(excalidrawAPI)}
+      >
+        Add ground here
+      </button>
+      <button
+        type="button"
+        className="physics-panel__secondary"
+        disabled={!stats.solid}
+        onClick={() =>
+          excalidrawAPI &&
+          setSolid(
+            excalidrawAPI,
+            excalidrawAPI.getSceneElements().filter(isSolid),
+            false,
+          )
+        }
+      >
+        Make everything not solid
+      </button>
+
+      <div className="physics-panel__hint">
+        Solid shapes push each other out of the way while you drag them.
+        <b> Locked</b> solid shapes never move: use them as ground and walls.
+        Groups move as one piece. With gravity on, shapes fall and stack; drag
+        and release quickly to throw one.
+        <br />
+        <br />
+        Gravity only runs in this browser: when collaborating, only one person
+        should turn it on.
+      </div>
+    </div>
+  );
+};
