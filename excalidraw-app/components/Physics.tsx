@@ -91,7 +91,17 @@ const DT = 1 / 60;
 const ITERATIONS = 6;
 const EPSILON = 0.02; // px; smaller net moves are not written
 const AIR_DAMPING = 0.995;
-const CONTACT_FRICTION = 0.8; // tangential velocity kept per frame in contact
+// Coulomb friction, applied to positions (XPBD style): a contact sticks while
+// the tangential slip this frame is below MU_STATIC × penetration, so a shape
+// rests on slopes up to atan(MU_STATIC) ≈ 27°; sliding loses MU_KINETIC ×
+// penetration per frame (deceleration ≈ MU_KINETIC × g on flat ground).
+const MU_STATIC = 0.5;
+const MU_KINETIC = 0.4;
+// sleep: a body that moved less than SLEEP_EPS px for SLEEP_FRAMES frames
+// stops being simulated until the scene changes or something hits it hard
+const SLEEP_EPS = 0.15;
+const SLEEP_FRAMES = 30;
+const WAKE_DEPTH = 1.5; // px of penetration from an awake body wakes a sleeper
 const LOST_MARGIN = 2000; // px below the lowest static body
 
 // ---------------------------------------------------------------------------
@@ -451,12 +461,16 @@ type Velocity = { vx: number; vy: number };
  * One simulation step. Mutates `body.off` and `velocities`. Returns true if
  * any body moved by more than EPSILON.
  */
+type SleepState = { asleep: Set<string>; still: Map<string, number> };
+
 const step = (
   bodies: Body[],
   velocities: Map<string, Velocity>,
   gravity: boolean,
+  sleep: SleepState,
 ): boolean => {
-  const dynamic = (b: Body) => !b.static && !b.held;
+  const sleeping = (b: Body) => gravity && sleep.asleep.has(b.key);
+  const dynamic = (b: Body) => !b.static && !b.held && !sleeping(b);
 
   // integrate
   if (gravity) {
@@ -479,7 +493,6 @@ const step = (
   }
 
   // resolve overlaps
-  const contactNormal = new Map<string, Vec>();
   for (let iter = 0; iter < ITERATIONS; iter++) {
     let any = false;
     for (let i = 0; i < bodies.length; i++) {
@@ -512,13 +525,32 @@ const step = (
             const kb = (hit.depth * invB) / total;
             A.off = [A.off[0] - hit.nx * ka, A.off[1] - hit.ny * ka];
             B.off = [B.off[0] + hit.nx * kb, B.off[1] + hit.ny * kb];
-            // normal pointing away from the other body
-            if (invA) {
-              contactNormal.set(A.key, [-hit.nx, -hit.ny]);
+            if (!gravity) {
+              continue;
             }
-            if (invB) {
-              contactNormal.set(B.key, [hit.nx, hit.ny]);
+            // a hard hit wakes a sleeping body for the next frame
+            if (hit.depth > WAKE_DEPTH) {
+              if (sleeping(A)) {
+                sleep.asleep.delete(A.key);
+              }
+              if (sleeping(B)) {
+                sleep.asleep.delete(B.key);
+              }
             }
+            // friction: remove (all / part of) the relative tangential
+            // displacement of this frame
+            const tx = -hit.ny;
+            const ty = hit.nx;
+            const slip =
+              (A.off[0] - B.off[0]) * tx + (A.off[1] - B.off[1]) * ty;
+            const corr =
+              Math.abs(slip) < MU_STATIC * hit.depth
+                ? slip
+                : Math.sign(slip) * MU_KINETIC * hit.depth;
+            const fa = (corr * invA) / total;
+            const fb = (corr * invB) / total;
+            A.off = [A.off[0] - tx * fa, A.off[1] - ty * fa];
+            B.off = [B.off[0] + tx * fb, B.off[1] + ty * fb];
           }
         }
       }
@@ -535,6 +567,16 @@ const step = (
       continue;
     }
     const len = Math.hypot(b.off[0], b.off[1]);
+    if (gravity) {
+      const n = len < SLEEP_EPS ? (sleep.still.get(b.key) ?? 0) + 1 : 0;
+      sleep.still.set(b.key, n);
+      if (n >= SLEEP_FRAMES) {
+        sleep.asleep.add(b.key);
+        b.off = [0, 0];
+        velocities.set(b.key, { vx: 0, vy: 0 });
+        continue;
+      }
+    }
     if (len < EPSILON) {
       b.off = [0, 0];
       if (gravity) {
@@ -544,18 +586,7 @@ const step = (
     }
     moved = true;
     if (gravity) {
-      let vx = b.off[0] / DT;
-      let vy = b.off[1] / DT;
-      const n = contactNormal.get(b.key);
-      if (n) {
-        // friction along the contact surface
-        const vn = vx * n[0] + vy * n[1];
-        const tx = vx - vn * n[0];
-        const ty = vy - vn * n[1];
-        vx = vn * n[0] + tx * CONTACT_FRICTION;
-        vy = vn * n[1] + ty * CONTACT_FRICTION;
-      }
-      velocities.set(b.key, { vx, vy });
+      velocities.set(b.key, { vx: b.off[0] / DT, vy: b.off[1] / DT });
     }
   }
   return moved;
@@ -577,7 +608,7 @@ const applyOffsets = (
     }
   }
   if (!moves.size) {
-    return;
+    return null;
   }
   const all = api.getSceneElementsIncludingDeleted();
   const byId = new Map(all.map((e) => [e.id, e]));
@@ -613,10 +644,22 @@ const applyOffsets = (
       updateBoundElements(el, scene, { simultaneouslyUpdated: movedClones });
     }
   }
-  api.updateScene({
-    elements: scene.getElementsIncludingDeleted(),
-    captureUpdate,
-  });
+  const written = scene.getElementsIncludingDeleted();
+  api.updateScene({ elements: written, captureUpdate });
+  return written;
+};
+
+/** changes whenever any non-deleted element changes, appears or disappears */
+const sceneSignature = (elements: readonly ExcalidrawElement[]) => {
+  let sum = 0;
+  let count = 0;
+  for (const el of elements) {
+    if (!el.isDeleted) {
+      sum += el.version;
+      count++;
+    }
+  }
+  return `${count}:${sum}`;
 };
 
 // ---------------------------------------------------------------------------
@@ -649,6 +692,8 @@ export const PhysicsController = () => {
     let applying = false;
     let lastHeld = new Map<string, Vec>();
     const velocities = new Map<string, Velocity>();
+    const sleep: SleepState = { asleep: new Set(), still: new Map() };
+    let lastWritten = "";
 
     const tick = () => {
       raf = 0;
@@ -662,8 +707,14 @@ export const PhysicsController = () => {
         schedule();
         return;
       }
+      const elements = api.getSceneElements();
+      // anything changed that we didn't write (user, collaborator): wake all
+      if (sceneSignature(elements) !== lastWritten || pointerDown) {
+        sleep.asleep.clear();
+        sleep.still.clear();
+      }
       const { active: bodies, lost, hasGround } = classify(
-        buildBodies(api.getSceneElements(), appState, pointerDown),
+        buildBodies(elements, appState, pointerDown),
       );
       for (const b of lost) {
         velocities.delete(b.key);
@@ -687,25 +738,33 @@ export const PhysicsController = () => {
       lastHeld = held;
       if (!s.gravity) {
         velocities.clear();
+        sleep.asleep.clear();
+        sleep.still.clear();
       }
 
       // no ground at all: nothing to land on, so gravity pauses
-      const moved = step(bodies, velocities, s.gravity && hasGround);
+      const moved = step(bodies, velocities, s.gravity && hasGround, sleep);
       if (moved) {
         applying = true;
         try {
           // pushes during a user gesture are undone together with it;
           // gravity motion is not recorded in history
-          applyOffsets(
+          const written = applyOffsets(
             api,
             bodies,
             s.gravity
               ? CaptureUpdateAction.NEVER
               : CaptureUpdateAction.EVENTUALLY,
           );
+          if (written) {
+            lastWritten = sceneSignature(written);
+          }
         } finally {
           applying = false;
         }
+      }
+      if (!moved) {
+        lastWritten = sceneSignature(elements);
       }
       if (s.gravity || moved || pointerDown) {
         schedule();
