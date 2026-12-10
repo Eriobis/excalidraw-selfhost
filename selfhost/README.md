@@ -29,8 +29,14 @@ live on the `selfhost` branch; `master` follows upstream.
     only in the tab that turned it on (not synced), so only one collaborator
     should enable it. Gravity pauses when there is no ground; shapes that
     fall 2000 px below the lowest ground stop and can be brought back.
-  - Collision shapes are convex (box, diamond, ellipse, convex hull of
-    lines/freehand). Bodies slide but don't rotate.
+  - collision shapes follow the drawing: open lines and pen strokes are solid
+    along the stroke (an L or a U cup holds things), closed lines and pen
+    loops are split into convex pieces (dents stay empty), and **hollow**
+    boxes / diamonds / ellipses are solid only along their outline
+    (containers, with a lid);
+  - Coulomb friction (shapes rest on slopes up to ~27°) and sleeping bodies,
+    so settled stacks stop completely; fast shapes are substepped so they
+    don't pass through thin lines. Bodies slide but don't rotate.
 - **Built with [bun](https://bun.sh)** (install + vite on the bun runtime):
   about 25 % faster Docker builds than pnpm. `bunfig.toml` uses the hoisted
   linker on purpose; the isolated one hands vite an old `sass` and the build

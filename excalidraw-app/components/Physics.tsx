@@ -86,7 +86,9 @@ const loadSettings = (): PhysicsSettings => {
 const physicsSettingsAtom = atom<PhysicsSettings>(loadSettings());
 
 const GRAVITY = 2400; // scene px / s²
-const MAX_SPEED = 4000; // scene px / s
+const MAX_SPEED = 3000; // scene px / s
+const SUBSTEP_MOVE = 5; // px; max move per substep (walls are >= 6 px thick)
+const MAX_SUBSTEPS = 10;
 const DT = 1 / 60;
 const ITERATIONS = 6;
 const EPSILON = 0.02; // px; smaller net moves are not written
@@ -157,57 +159,279 @@ const convexHull = (pts: Vec[]): Vec[] => {
   return lower.concat(upper);
 };
 
-const elementPolygon = (
+const cross3 = (o: Vec, a: Vec, b: Vec) =>
+  (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+
+/** Ramer–Douglas–Peucker polyline simplification */
+const simplify = (pts: Vec[], eps: number): Vec[] => {
+  if (pts.length < 3) {
+    return pts;
+  }
+  const keep = new Uint8Array(pts.length);
+  keep[0] = keep[pts.length - 1] = 1;
+  const stack: [number, number][] = [[0, pts.length - 1]];
+  while (stack.length) {
+    const [i0, i1] = stack.pop()!;
+    const [ax, ay] = pts[i0];
+    const [bx, by] = pts[i1];
+    const len = Math.hypot(bx - ax, by - ay) || 1e-9;
+    let best = -1;
+    let bestD = eps;
+    for (let i = i0 + 1; i < i1; i++) {
+      const d =
+        Math.abs((bx - ax) * (ay - pts[i][1]) - (ax - pts[i][0]) * (by - ay)) /
+        len;
+      if (d > bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    if (best >= 0) {
+      keep[best] = 1;
+      stack.push([i0, best], [best, i1]);
+    }
+  }
+  return pts.filter((_, i) => keep[i]);
+};
+
+const isConvex = (poly: Vec[]) => {
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const c = poly[(i + 2) % poly.length];
+    if (cross3(a, b, c) < -1e-6) {
+      return false;
+    }
+  }
+  return true;
+};
+
+/**
+ * Splits a simple (possibly concave) polygon into convex pieces: ear-clipping
+ * triangulation, then Hertel–Mehlhorn merging of adjacent pieces while the
+ * result stays convex. Returns null for self-intersecting input.
+ */
+const convexDecompose = (input: Vec[]): Vec[][] | null => {
+  // drop duplicate / collinear points, orient counter-clockwise (cross > 0)
+  let pts = input.filter(
+    (p, i) =>
+      Math.hypot(
+        p[0] - input[(i + 1) % input.length][0],
+        p[1] - input[(i + 1) % input.length][1],
+      ) > 1e-6,
+  );
+  pts = pts.filter(
+    (p, i) =>
+      Math.abs(
+        cross3(pts[(i - 1 + pts.length) % pts.length], p, pts[(i + 1) % pts.length]),
+      ) > 1e-6,
+  );
+  if (pts.length < 3) {
+    return null;
+  }
+  let area = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [x1, y1] = pts[i];
+    const [x2, y2] = pts[(i + 1) % pts.length];
+    area += x1 * y2 - x2 * y1;
+  }
+  if (area < 0) {
+    pts = pts.reverse();
+  }
+  if (isConvex(pts)) {
+    return [pts];
+  }
+  // ear clipping on indices
+  const idx = pts.map((_, i) => i);
+  const tris: number[][] = [];
+  let guard = 0;
+  while (idx.length > 3 && guard++ < 10000) {
+    let clipped = false;
+    for (let k = 0; k < idx.length; k++) {
+      const i0 = idx[(k - 1 + idx.length) % idx.length];
+      const i1 = idx[k];
+      const i2 = idx[(k + 1) % idx.length];
+      const [a, b, c] = [pts[i0], pts[i1], pts[i2]];
+      if (cross3(a, b, c) <= 1e-9) {
+        continue; // reflex
+      }
+      const inside = idx.some(
+        (j) =>
+          j !== i0 &&
+          j !== i1 &&
+          j !== i2 &&
+          cross3(a, b, pts[j]) >= 0 &&
+          cross3(b, c, pts[j]) >= 0 &&
+          cross3(c, a, pts[j]) >= 0,
+      );
+      if (inside) {
+        continue;
+      }
+      tris.push([i0, i1, i2]);
+      idx.splice(k, 1);
+      clipped = true;
+      break;
+    }
+    if (!clipped) {
+      return null; // self-intersecting
+    }
+  }
+  tris.push([...idx]);
+  // Hertel–Mehlhorn: merge pieces across shared edges while convex
+  const pieces = tris;
+  let merged = true;
+  while (merged) {
+    merged = false;
+    outer: for (let a = 0; a < pieces.length; a++) {
+      for (let b = a + 1; b < pieces.length; b++) {
+        const P = pieces[a];
+        const Q = pieces[b];
+        for (let i = 0; i < P.length; i++) {
+          const u = P[i];
+          const v = P[(i + 1) % P.length];
+          const j = Q.findIndex((q, k) => q === v && Q[(k + 1) % Q.length] === u);
+          if (j < 0) {
+            continue;
+          }
+          // P rotated to start at v and end at u; Q's vertices strictly
+          // between u and v
+          const pr = [...P.slice(i + 1), ...P.slice(0, i + 1)];
+          const qr = [...Q.slice(j + 1), ...Q.slice(0, j + 1)];
+          const cand = [...pr, ...qr.slice(1, -1)];
+          if (isConvex(cand.map((n) => pts[n]))) {
+            pieces[a] = cand;
+            pieces.splice(b, 1);
+            merged = true;
+            break outer;
+          }
+        }
+      }
+    }
+  }
+  return pieces.map((piece) => piece.map((n) => pts[n]));
+};
+
+/** thick quads along a polyline: the collision shape of an outline */
+const strokeQuads = (pts: Vec[], closed: boolean, thickness: number) => {
+  const h = thickness / 2;
+  const quads: Poly[] = [];
+  const n = closed ? pts.length : pts.length - 1;
+  for (let i = 0; i < n; i++) {
+    const [px, py] = pts[i];
+    const [qx, qy] = pts[(i + 1) % pts.length];
+    const len = Math.hypot(qx - px, qy - py);
+    if (len < 1e-6) {
+      continue;
+    }
+    const dx = ((qx - px) / len) * h;
+    const dy = ((qy - py) / len) * h;
+    // extended by h at both ends so consecutive segments overlap at joints
+    quads.push([
+      [px - dx - dy, py - dy + dx],
+      [qx + dx - dy, qy + dy + dx],
+      [qx + dx + dy, qy + dy - dx],
+      [px - dx + dy, py - dy - dx],
+    ]);
+  }
+  return quads;
+};
+
+/** hollow = only the outline is solid (containers); rect/diamond/ellipse */
+const isHollow = (el: ExcalidrawElement) =>
+  (el.customData as { hollow?: boolean } | undefined)?.hollow === true;
+
+export const canBeHollow = (el: ExcalidrawElement) =>
+  el.type === "rectangle" || el.type === "diamond" || el.type === "ellipse";
+
+/**
+ * Convex collision pieces of an element, in scene coordinates:
+ * - open lines / pen strokes: thick quads along the stroke;
+ * - closed lines / pen loops: convex decomposition of the filled outline;
+ * - hollow rectangles / diamonds / ellipses: thick quads along the outline;
+ * - everything else: its filled (convex) box, rhombus or ellipse.
+ */
+const elementPolygons = (
   el: ExcalidrawElement,
   elementsMap: Map<string, ExcalidrawElement>,
-): Poly | null => {
+): Poly[] => {
   const [, , , , cx, cy] = getElementAbsoluteCoords(el, elementsMap as any);
-  let local: Vec[];
   const { x, y, width: w, height: h } = el;
+  const thickness = Math.max(6, el.strokeWidth * 2 + 2);
+  let pts: Vec[];
+  let closed = true;
+  let freeform = false;
   if (isLinearElement(el) || isFreeDrawElement(el)) {
-    local = convexHull(
-      (el.points as readonly (readonly [number, number])[]).map(
-        ([px, py]) => [x + px, y + py] as Vec,
-      ),
+    freeform = true;
+    pts = (el.points as readonly (readonly [number, number])[]).map(
+      ([px, py]) => [x + px, y + py] as Vec,
     );
-    if (local.length < 2) {
-      return null;
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    const gap = first && last ? Math.hypot(last[0] - first[0], last[1] - first[1]) : 0;
+    closed =
+      pts.length >= 3 &&
+      ((el.type === "line" && (el as { polygon?: boolean }).polygon) ||
+        gap <= Math.max(12, 0.12 * Math.min(w, h)));
+    if (closed && gap <= 1e-6) {
+      pts = pts.slice(0, -1);
     }
   } else if (el.type === "diamond") {
-    local = [
+    pts = [
       [x + w / 2, y],
       [x + w, y + h / 2],
       [x + w / 2, y + h],
       [x, y + h / 2],
     ];
   } else if (el.type === "ellipse") {
-    const N = 20;
-    local = [];
+    const N = 24;
+    pts = [];
     for (let i = 0; i < N; i++) {
       const a = (i / N) * Math.PI * 2;
-      local.push([
+      pts.push([
         x + w / 2 + (Math.cos(a) * w) / 2,
         y + h / 2 + (Math.sin(a) * h) / 2,
       ]);
     }
   } else {
-    local = [
+    pts = [
       [x, y],
       [x + w, y],
       [x + w, y + h],
       [x, y + h],
     ];
   }
-  if (!el.angle) {
-    return local;
+  if (el.angle) {
+    const cos = Math.cos(el.angle);
+    const sin = Math.sin(el.angle);
+    pts = pts.map(([px, py]) => {
+      const dx = px - cx;
+      const dy = py - cy;
+      return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos] as Vec;
+    });
   }
-  const cos = Math.cos(el.angle);
-  const sin = Math.sin(el.angle);
-  return local.map(([px, py]) => {
-    const dx = px - cx;
-    const dy = py - cy;
-    return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos] as Vec;
-  });
+  if (!pts.length) {
+    return [];
+  }
+  if (freeform) {
+    // pen strokes have hundreds of points: simplify (more if still large)
+    let eps = 2;
+    let simple = simplify(closed ? [...pts, pts[0]] : pts, eps);
+    while (simple.length > 64 && eps < 64) {
+      eps *= 2;
+      simple = simplify(closed ? [...pts, pts[0]] : pts, eps);
+    }
+    if (closed) {
+      simple = simple.slice(0, -1);
+    }
+    if (!closed || simple.length < 3) {
+      return strokeQuads(simple.length > 1 ? simple : pts, false, thickness);
+    }
+    return convexDecompose(simple) ?? [convexHull(simple)];
+  }
+  if (canBeHollow(el) && isHollow(el)) {
+    return strokeQuads(pts, true, thickness);
+  }
+  return [pts];
 };
 
 type AABB = [number, number, number, number];
@@ -314,6 +538,8 @@ type Body = {
   /** every element that moves with the body (incl. bound text) */
   members: NonDeletedExcalidrawElement[];
   polys: Poly[];
+  /** per-poly bounds (at offset 0), for the narrow-phase pre-check */
+  pbounds: AABB[];
   bounds: AABB; // at offset 0
   static: boolean;
   held: boolean;
@@ -387,10 +613,7 @@ const buildBodies = (
     }
     const polys: Poly[] = [];
     for (const el of solids) {
-      const p = elementPolygon(el, elementsMap);
-      if (p) {
-        polys.push(p);
-      }
+      polys.push(...elementPolygons(el, elementsMap));
     }
     if (!polys.length) {
       continue;
@@ -403,8 +626,8 @@ const buildBodies = (
       }
     }
     let bounds: AABB = [Infinity, Infinity, -Infinity, -Infinity];
-    for (const p of polys) {
-      const b = polyBounds(p);
+    const pbounds = polys.map(polyBounds);
+    for (const b of pbounds) {
       bounds = [
         Math.min(bounds[0], b[0]),
         Math.min(bounds[1], b[1]),
@@ -416,6 +639,7 @@ const buildBodies = (
       key,
       members,
       polys,
+      pbounds,
       bounds,
       static: list.some((el) => el.locked || isAnchored(el)),
       held: members.some((el) => heldIds.has(el.id)),
@@ -457,6 +681,12 @@ const classify = (bodies: Body[]) => {
 
 type Velocity = { vx: number; vy: number };
 
+const boundsOverlap = (a: AABB, oa: Vec, b: AABB, ob: Vec) =>
+  a[0] + oa[0] < b[2] + ob[0] &&
+  b[0] + ob[0] < a[2] + oa[0] &&
+  a[1] + oa[1] < b[3] + ob[1] &&
+  b[1] + ob[1] < a[3] + oa[1];
+
 /**
  * One simulation step. Mutates `body.off` and `velocities`. Returns true if
  * any body moved by more than EPSILON.
@@ -472,95 +702,125 @@ const step = (
   const sleeping = (b: Body) => gravity && sleep.asleep.has(b.key);
   const dynamic = (b: Body) => !b.static && !b.held && !sleeping(b);
 
-  // integrate
+  // substeps: thin walls (outlines, hollow shapes) must not be tunnelled
+  // through, so no body moves more than SUBSTEP_MOVE px per substep
+  let substeps = 1;
   if (gravity) {
     for (const b of bodies) {
       if (!dynamic(b)) {
         continue;
       }
       const v = velocities.get(b.key) ?? { vx: 0, vy: 0 };
-      v.vy += GRAVITY * DT;
       v.vx *= AIR_DAMPING;
       v.vy *= AIR_DAMPING;
-      const s = Math.hypot(v.vx, v.vy);
-      if (s > MAX_SPEED) {
-        v.vx = (v.vx / s) * MAX_SPEED;
-        v.vy = (v.vy / s) * MAX_SPEED;
+      const sp = Math.hypot(v.vx, v.vy);
+      if (sp > MAX_SPEED) {
+        v.vx = (v.vx / sp) * MAX_SPEED;
+        v.vy = (v.vy / sp) * MAX_SPEED;
       }
       velocities.set(b.key, v);
-      b.off = [v.vx * DT, v.vy * DT];
+      const move = (Math.min(sp, MAX_SPEED) + GRAVITY * DT) * DT;
+      substeps = Math.max(substeps, Math.ceil(move / SUBSTEP_MOVE));
     }
+    substeps = Math.min(substeps, MAX_SUBSTEPS);
   }
+  const h = DT / substeps;
 
-  // resolve overlaps
-  for (let iter = 0; iter < ITERATIONS; iter++) {
-    let any = false;
-    for (let i = 0; i < bodies.length; i++) {
-      const A = bodies[i];
-      for (let j = i + 1; j < bodies.length; j++) {
-        const B = bodies[j];
-        const invA = dynamic(A) ? 1 : 0;
-        const invB = dynamic(B) ? 1 : 0;
-        if (invA + invB === 0) {
+  for (let sub = 0; sub < substeps; sub++) {
+    // integrate
+    const before = new Map<string, Vec>();
+    if (gravity) {
+      for (const b of bodies) {
+        if (!dynamic(b)) {
           continue;
         }
-        // broad phase
-        if (
-          A.bounds[0] + A.off[0] >= B.bounds[2] + B.off[0] ||
-          B.bounds[0] + B.off[0] >= A.bounds[2] + A.off[0] ||
-          A.bounds[1] + A.off[1] >= B.bounds[3] + B.off[1] ||
-          B.bounds[1] + B.off[1] >= A.bounds[3] + A.off[1]
-        ) {
-          continue;
-        }
-        for (const pa of A.polys) {
-          for (const pb of B.polys) {
-            const hit = sat(pa, A.off, pb, B.off);
-            if (!hit || hit.depth < 1e-3) {
-              continue;
-            }
-            any = true;
-            const total = invA + invB;
-            const ka = (hit.depth * invA) / total;
-            const kb = (hit.depth * invB) / total;
-            A.off = [A.off[0] - hit.nx * ka, A.off[1] - hit.ny * ka];
-            B.off = [B.off[0] + hit.nx * kb, B.off[1] + hit.ny * kb];
-            if (!gravity) {
-              continue;
-            }
-            // a hard hit wakes a sleeping body for the next frame
-            if (hit.depth > WAKE_DEPTH) {
-              if (sleeping(A)) {
-                sleep.asleep.delete(A.key);
+        const v = velocities.get(b.key)!;
+        v.vy += GRAVITY * h;
+        before.set(b.key, b.off);
+        b.off = [b.off[0] + v.vx * h, b.off[1] + v.vy * h];
+      }
+    }
+
+    // resolve overlaps
+    for (let iter = 0; iter < ITERATIONS; iter++) {
+      let any = false;
+      for (let i = 0; i < bodies.length; i++) {
+        const A = bodies[i];
+        for (let j = i + 1; j < bodies.length; j++) {
+          const B = bodies[j];
+          const invA = dynamic(A) ? 1 : 0;
+          const invB = dynamic(B) ? 1 : 0;
+          if (invA + invB === 0) {
+            continue;
+          }
+          if (!boundsOverlap(A.bounds, A.off, B.bounds, B.off)) {
+            continue;
+          }
+          for (let a = 0; a < A.polys.length; a++) {
+            for (let c = 0; c < B.polys.length; c++) {
+              if (!boundsOverlap(A.pbounds[a], A.off, B.pbounds[c], B.off)) {
+                continue;
               }
-              if (sleeping(B)) {
-                sleep.asleep.delete(B.key);
+              const hit = sat(A.polys[a], A.off, B.polys[c], B.off);
+              if (!hit || hit.depth < 1e-3) {
+                continue;
               }
+              any = true;
+              const total = invA + invB;
+              const ka = (hit.depth * invA) / total;
+              const kb = (hit.depth * invB) / total;
+              A.off = [A.off[0] - hit.nx * ka, A.off[1] - hit.ny * ka];
+              B.off = [B.off[0] + hit.nx * kb, B.off[1] + hit.ny * kb];
+              if (!gravity) {
+                continue;
+              }
+              // a hard hit wakes a sleeping body for the next frame
+              if (hit.depth > WAKE_DEPTH) {
+                if (sleeping(A)) {
+                  sleep.asleep.delete(A.key);
+                }
+                if (sleeping(B)) {
+                  sleep.asleep.delete(B.key);
+                }
+              }
+              // friction: remove (all / part of) the relative tangential
+              // displacement of this substep
+              const pa = before.get(A.key) ?? A.off;
+              const pb = before.get(B.key) ?? B.off;
+              const tx = -hit.ny;
+              const ty = hit.nx;
+              const slip =
+                (A.off[0] - pa[0] - (B.off[0] - pb[0])) * tx +
+                (A.off[1] - pa[1] - (B.off[1] - pb[1])) * ty;
+              const corr =
+                Math.abs(slip) < MU_STATIC * hit.depth
+                  ? slip
+                  : Math.sign(slip) * MU_KINETIC * hit.depth;
+              const fa = (corr * invA) / total;
+              const fb = (corr * invB) / total;
+              A.off = [A.off[0] - tx * fa, A.off[1] - ty * fa];
+              B.off = [B.off[0] + tx * fb, B.off[1] + ty * fb];
             }
-            // friction: remove (all / part of) the relative tangential
-            // displacement of this frame
-            const tx = -hit.ny;
-            const ty = hit.nx;
-            const slip =
-              (A.off[0] - B.off[0]) * tx + (A.off[1] - B.off[1]) * ty;
-            const corr =
-              Math.abs(slip) < MU_STATIC * hit.depth
-                ? slip
-                : Math.sign(slip) * MU_KINETIC * hit.depth;
-            const fa = (corr * invA) / total;
-            const fb = (corr * invB) / total;
-            A.off = [A.off[0] - tx * fa, A.off[1] - ty * fa];
-            B.off = [B.off[0] + tx * fb, B.off[1] + ty * fb];
           }
         }
       }
+      if (!any) {
+        break;
+      }
     }
-    if (!any) {
-      break;
+
+    // velocities from this substep's displacement (position-based dynamics)
+    if (gravity) {
+      for (const [key, prev] of before) {
+        const b = bodies.find((x) => x.key === key)!;
+        velocities.set(key, {
+          vx: (b.off[0] - prev[0]) / h,
+          vy: (b.off[1] - prev[1]) / h,
+        });
+      }
     }
   }
 
-  // velocities from displacement (position-based dynamics)
   let moved = false;
   for (const b of bodies) {
     if (!dynamic(b)) {
@@ -585,9 +845,6 @@ const step = (
       continue;
     }
     moved = true;
-    if (gravity) {
-      velocities.set(b.key, { vx: b.off[0] / DT, vy: b.off[1] / DT });
-    }
   }
   return moved;
 };
@@ -835,7 +1092,7 @@ const selectedSolidable = (api: ExcalidrawImperativeAPI) => {
 const setFlags = (
   api: ExcalidrawImperativeAPI,
   targets: readonly ExcalidrawElement[],
-  flags: { solid?: boolean; anchored?: boolean },
+  flags: { solid?: boolean; anchored?: boolean; hollow?: boolean },
 ) => {
   const ids = new Set(targets.map((t) => t.id));
   if (!ids.size) {
@@ -946,6 +1203,8 @@ export const PhysicsPanel = () => {
     selected: 0,
     selectedSolid: 0,
     selectedAnchored: 0,
+    selectedHollowable: 0,
+    selectedHollow: 0,
     solid: 0,
     ground: 0,
     lost: 0,
@@ -963,6 +1222,8 @@ export const PhysicsPanel = () => {
       let solid = 0;
       let ground = 0;
       let selectedAnchored = 0;
+      let selectedHollowable = 0;
+      let selectedHollow = 0;
       for (const el of elements) {
         if (!canBeSolid(el)) {
           continue;
@@ -975,6 +1236,10 @@ export const PhysicsPanel = () => {
           selected++;
           selectedSolid += s ? 1 : 0;
           selectedAnchored += fixed ? 1 : 0;
+          if (canBeHollow(el)) {
+            selectedHollowable++;
+            selectedHollow += s && isHollow(el) ? 1 : 0;
+          }
         }
       }
       const lost = solid
@@ -984,6 +1249,8 @@ export const PhysicsPanel = () => {
         selected,
         selectedSolid,
         selectedAnchored,
+        selectedHollowable,
+        selectedHollow,
         solid,
         ground,
         lost,
@@ -1027,7 +1294,7 @@ export const PhysicsPanel = () => {
             excalidrawAPI,
             selectedSolidable(excalidrawAPI),
             allSelectedSolid
-              ? { solid: false, anchored: false }
+              ? { solid: false, anchored: false, hollow: false }
               : { solid: true },
           )
         }
@@ -1058,6 +1325,27 @@ export const PhysicsPanel = () => {
         }
       >
         {allSelectedAnchored ? "Unanchor selection" : "Anchor selection"}
+      </button>
+      <button
+        type="button"
+        className="physics-panel__secondary"
+        disabled={!stats.selectedHollowable}
+        title="Hollow boxes, diamonds and ellipses are solid only along their outline, so other shapes fit inside them. Lines and pen strokes are always solid along the stroke."
+        onClick={() =>
+          excalidrawAPI &&
+          setFlags(
+            excalidrawAPI,
+            selectedSolidable(excalidrawAPI).filter(canBeHollow),
+            stats.selectedHollow === stats.selectedHollowable
+              ? { hollow: false }
+              : { solid: true, hollow: true },
+          )
+        }
+      >
+        {stats.selectedHollowable > 0 &&
+        stats.selectedHollow === stats.selectedHollowable
+          ? "Make selection filled"
+          : "Make selection hollow (container)"}
       </button>
       {stats.lost > 0 && (
         <div className="physics-panel__lost">
@@ -1127,7 +1415,7 @@ export const PhysicsPanel = () => {
           setFlags(
             excalidrawAPI,
             excalidrawAPI.getSceneElements().filter(isSolid),
-            { solid: false, anchored: false },
+            { solid: false, anchored: false, hollow: false },
           )
         }
       >
@@ -1138,7 +1426,10 @@ export const PhysicsPanel = () => {
         Solid shapes push each other out of the way while you drag them.
         <b> Anchored</b> (or locked) solid shapes never move by themselves: use
         them as ground, walls and ramps. You can still select, move and resize
-        them. Groups move as one piece. With gravity on, shapes fall and stack;
+        them. <b>Hollow</b> boxes, diamonds and ellipses are solid only along
+        their outline: drop shapes inside them. Lines and pen strokes are solid
+        along the stroke (an L or a cup holds things); closed pen loops are
+        solid inside, dents included. Groups move as one piece. With gravity on, shapes fall and stack;
         drag and release quickly to throw one. Shapes that fall far below the
         lowest ground stop and can be brought back.
         <br />
